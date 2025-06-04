@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"os"
 	"os/signal"
 	"syscall"
@@ -20,7 +21,9 @@ func main() {
 	}
 	config, err := config.Read(configPath)
 	if err != nil {
-		log.Printf("Failed to read config: %v", err)
+		sanitizedErr := strings.ReplaceAll(err.Error(), "\n", "")
+		sanitizedErr = strings.ReplaceAll(sanitizedErr, "\r", "")
+		log.Printf("Failed to read config: %v", sanitizedErr)
 		os.Exit(1)
 	}
 
