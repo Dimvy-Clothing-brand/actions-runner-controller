@@ -1,105 +1,114 @@
 # actions-runner-controller
 
-A Kubernetes controller for managing self-hosted GitHub Actions runners.
-
-## Overview
-
-This repository provides a Kubernetes controller (`actions-runner-controller`) that automates the lifecycle management of self-hosted GitHub Actions runners on your Kubernetes cluster. With this controller, you can easily scale, update, and monitor your runners using Kubernetes-native tools and resources.
+A Kubernetes controller for managing self-hosted GitHub Actions runners at scale. This project automates the deployment, scaling, and management of GitHub Actions runners on your Kubernetes cluster, making CI/CD workflows more efficient, secure, and customizable.
 
 ## Features
 
-- **Automated Runner Management:** Create, scale, and delete runners using Kubernetes manifests.
-- **Secure Registration:** Automatically registers and unregisters runners with your GitHub repositories or organizations.
-- **Resource Efficiency:** Runners are managed as pods, making use of Kubernetes scheduling and resource management.
-- **Custom Configuration:** Supports custom labels, environment variables, and runner configurations.
-- **Observability:** Exposes Prometheus metrics for monitoring runner status and health.
+- **Automated Runner Provisioning:** Dynamically launches and terminates self-hosted runners as needed.
+- **Runner Autoscaling:** Scales runners up or down based on job demand or custom metrics.
+- **Multi-Repository Support:** Supports runners for multiple GitHub repositories, organizations, or enterprises.
+- **Secure by Design:** Leverages Kubernetes RBAC and secrets to keep sensitive data safe.
+- **Custom Runner Images:** Use your own container images for specialized build environments.
+- **Management API:** Integrates with GitHub’s REST API for seamless runner registration and deregistration.
+
+## Prerequisites
+
+- Kubernetes cluster (>=1.22 recommended)
+- kubectl configured for your cluster
+- GitHub Personal Access Token with `repo` and `admin:org` scopes
+- Helm (optional, for easier installation)
+
+## Installation
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/nodoubtz/actions-runner-controller.git
+cd actions-runner-controller
+```
+
+### 2. Install CRDs
+
+```bash
+kubectl apply -f config/crd/
+```
+
+### 3. Deploy the Controller
+
+```bash
+kubectl apply -f config/deploy/
+```
+
+Or use Helm:
+
+```bash
+helm repo add arc https://nodoubtz.github.io/actions-runner-controller/
+helm install actions-runner-controller arc/actions-runner-controller
+```
 
 ## Getting Started
 
-### Prerequisites
+### 1. Create a RunnerDeployment
 
-- Kubernetes cluster (v1.16 or later recommended)
-- kubectl configured for your cluster
-- GitHub personal access token with `repo` and `admin:org` permissions
+Create a `RunnerDeployment` YAML manifest:
 
-### Installation
-
-You can install `actions-runner-controller` using Helm or by applying the provided manifests.
-
-#### Using Helm
-
-```sh
-helm repo add actions-runner-controller https://actions-runner-controller.github.io/actions-runner-controller
-helm repo update
-helm install actions-runner-controller actions-runner-controller/actions-runner-controller -n actions-runner-system --create-namespace
+```yaml
+apiVersion: actions.summerwind.dev/v1alpha1
+kind: RunnerDeployment
+metadata:
+  name: example-runner-deployment
+spec:
+  replicas: 2
+  template:
+    spec:
+      repository: nodoubtz/actions-runner-controller
+      image: summerwind/actions-runner:latest
+      env: []
 ```
 
-#### Using kubectl
+Apply it:
 
-```sh
-kubectl apply -f https://github.com/actions/actions-runner-controller/releases/latest/download/actions-runner-controller.yaml
+```bash
+kubectl apply -f runner-deployment.yaml
 ```
 
-### Configuration
+### 2. Monitor Runners
 
-1. **Create a GitHub Secret:**
+Check runner pods:
 
-   Store your GitHub token as a Kubernetes secret:
+```bash
+kubectl get pods -l app=actions-runner-controller
+kubectl get runners
+```
 
-   ```sh
-   kubectl create secret generic controller-manager \
-     -n actions-runner-system \
-     --from-literal=github_token=<YOUR_GITHUB_TOKEN>
-   ```
+## Configuration
 
-2. **Deploy a Runner:**
+- **GitHub Token:** Store your token as a Kubernetes Secret and reference it in your runner spec.
+- **Custom Runner Images:** Specify the `image` field in the runner spec.
+- **Scaling:** Adjust the `replicas` field or use the HPA integration.
 
-   Example manifest for a repository runner:
-
-   ```yaml
-   apiVersion: actions.summerwind.dev/v1alpha1
-   kind: RunnerDeployment
-   metadata:
-     name: example-runner-deployment
-     namespace: actions-runner-system
-   spec:
-     replicas: 2
-     template:
-       spec:
-         repository: nodoubtz/actions-runner-controller
-   ```
-
-   Apply the manifest:
-
-   ```sh
-   kubectl apply -f runner-deployment.yaml
-   ```
-
-## Usage
-
-- **Scaling runners:** Modify the `replicas` field in your RunnerDeployment.
-- **Customizing runners:** Add environment variables, labels, or custom runner images in the `spec.template.spec`.
-- **Monitoring:** Check the status of runners with `kubectl get runners -n actions-runner-system`.
+See [`docs/`](docs/) for more advanced configuration options.
 
 ## Security
 
-- Store credentials securely using Kubernetes secrets.
-- Limit the scope of GitHub tokens.
-- Regularly update the controller and runner images.
-
-## Documentation
-
-- [Official Documentation](https://actions-runner-controller.github.io/actions-runner-controller/)
-- [GitHub Actions Runner Controller FAQ](https://github.com/actions/actions-runner-controller/blob/main/docs/FAQ.md)
+- Runners are isolated in Kubernetes pods.
+- Sensitive tokens and secrets are mounted via Kubernetes Secrets.
+- RBAC is enforced for all controller operations.
 
 ## Contributing
 
-Contributions are welcome! Please read the [contributing guide](CONTRIBUTING.md) for details.
+1. Fork the repo
+2. Create your feature branch (`git checkout -b feature/my-feature`)
+3. Commit your changes (`git commit -am 'Add new feature'`)
+4. Push to the branch (`git push origin feature/my-feature`)
+5. Open a Pull Request
 
 ## License
 
-This project is licensed under the MIT License.
+[MIT](LICENSE)
 
 ---
 
-**Note:** Replace `<YOUR_GITHUB_TOKEN>` with your actual GitHub token. For advanced configurations, refer to the [official documentation](https://actions-runner-controller.github.io/actions-runner-controller/).
+**References:**
+- [GitHub Actions Documentation](https://docs.github.com/en/actions)
+- [Kubernetes Documentation](https://kubernetes.io/docs/)
