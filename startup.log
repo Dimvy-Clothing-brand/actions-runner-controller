@@ -1,0 +1,24 @@
+2025-06-24T21:29:56Z	INFO	Using options	{"runner-max-concurrent-reconciles": 2}
+2025-06-24T21:29:56Z	INFO	AutoscalingListener logging parameters changed	{"LogLevel": "debug", "LogFormat": "text"}
+2025-06-24T21:29:56Z	ERROR	controller-runtime.client.config	unable to load in-cluster config	{"error": "unable to load in-cluster configuration, KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT must be defined"}
+sigs.k8s.io/controller-runtime/pkg/client/config.loadConfig.func1
+	/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.20.4/pkg/client/config/config.go:133
+sigs.k8s.io/controller-runtime/pkg/client/config.loadConfig
+	/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.20.4/pkg/client/config/config.go:155
+sigs.k8s.io/controller-runtime/pkg/client/config.GetConfigWithContext
+	/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.20.4/pkg/client/config/config.go:97
+sigs.k8s.io/controller-runtime/pkg/client/config.GetConfig
+	/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.20.4/pkg/client/config/config.go:77
+sigs.k8s.io/controller-runtime/pkg/client/config.GetConfigOrDie
+	/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.20.4/pkg/client/config/config.go:175
+main.main
+	/workspaces/actions-runner-controller/main.go:227
+runtime.main
+	/usr/local/go/src/runtime/proc.go:283
+2025-06-24T21:29:56Z	ERROR	controller-runtime.client.config	unable to get kubeconfig	{"error": "invalid configuration: no configuration has been provided, try setting KUBERNETES_MASTER environment variable", "errorCauses": [{"error": "no configuration has been provided, try setting KUBERNETES_MASTER environment variable"}]}
+sigs.k8s.io/controller-runtime/pkg/client/config.GetConfigOrDie
+	/go/pkg/mod/sigs.k8s.io/controller-runtime@v0.20.4/pkg/client/config/config.go:177
+main.main
+	/workspaces/actions-runner-controller/main.go:227
+runtime.main
+	/usr/local/go/src/runtime/proc.go:283

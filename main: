@@ -1,0 +1,42 @@
+main:
+  params: [project_id]
+  steps:
+    - init:
+        assign:
+          - query: |
+              WITH logs AS (
+                SELECT * FROM `gtm-kqqwvx2-zgi2z.global._Default._AllLogs`
+                UNION ALL
+                SELECT * FROM `gtm-kqqwvx2-zgi2z.global._Required._AllLogs`
+              )
+              SELECT
+                timestamp,
+                severity,
+                text_payload,
+                proto_payload,
+                json_payload
+              FROM logs
+              WHERE
+                (NORMALIZE_AND_CASEFOLD(logs.resource.type, NFKC) = "audited_resource"
+                 AND NORMALIZE_AND_CASEFOLD(SAFE.STRING(logs.resource.labels["method"]), NFKC) = "google.cloud.bigquery.analyticshub.v1.analyticshubservice.setiampolicy"
+                 AND NORMALIZE_AND_CASEFOLD(SAFE.STRING(logs.resource.labels["service"]), NFKC) = "analyticshub.googleapis.com")
+              ORDER BY timestamp DESC, insert_id DESC
+              LIMIT 10000
+    - run_query:
+        call: googleapis.bigquery.v2.jobs.insert
+        args:
+          projectId: ${project_id}
+          body:
+            configuration:
+              query:
+                query: ${query}
+                useLegacySql: false
+        result: query_job
+    - get_results:
+        call: googleapis.bigquery.v2.jobs.getQueryResults
+        args:
+          projectId: ${project_id}
+          jobId: ${query_job.jobReference.jobId}
+        result: results
+    - return_results:
+        return: ${results}
