@@ -35,12 +35,3 @@ def run_query(request):
         output.append(dict(row))
     return {"rows": output}
 
-main:
-  steps:
-    - call_function:
-        call: http.get
-        args:
-          url: "<FUNCTION_URL>"
-        result: response
-    - return_result:
-        return: ${response.body}
