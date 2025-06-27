@@ -1,0 +1,101 @@
+name: Cleanup
+
+on:
+  schedule:
+    - cron: '0 0 * * SUN' # Every Sunday at midnight UTC
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cleanup-artifacts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete old artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: artifacts } = await github.rest.actions.listArtifactsForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+            });
+
+            const cutoff = new Date();
+            cutoff.setDate(cutoff.getDate() - 30); // Keep artifacts for 30 days
+
+            for (const artifact of artifacts.artifacts) {
+              const createdAt = new Date(artifact.created_at);
+              if (createdAt < cutoff) {
+                console.log(`Deleting artifact: ${artifact.name} (${artifact.created_at})`);
+                await github.rest.actions.deleteArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: artifact.id,
+                });
+              }
+            }
+
+  cleanup-workflow-runs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete old workflow runs
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const cutoff = new Date();
+            cutoff.setDate(cutoff.getDate() - 90); // Keep workflow runs for 90 days
+
+            const workflows = await github.rest.actions.listRepoWorkflows({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+            });
+
+            for (const workflow of workflows.data.workflows) {
+              const runs = await github.rest.actions.listWorkflowRuns({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: workflow.id,
+                status: 'completed',
+              });
+
+              for (const run of runs.data.workflow_runs) {
+                const createdAt = new Date(run.created_at);
+                if (createdAt < cutoff && run.conclusion !== 'success') {
+                  console.log(`Deleting workflow run: ${run.name} #${run.run_number} (${run.created_at})`);
+                  await github.rest.actions.deleteWorkflowRun({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    run_id: run.id,
+                  });
+                }
+              }
+            }
+
+  cleanup-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cleanup cache
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const caches = await github.rest.actions.getActionsCacheList({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+            });
+
+            const cutoff = new Date();
+            cutoff.setDate(cutoff.getDate() - 14); // Keep cache for 14 days
+
+            for (const cache of caches.data.actions_caches) {
+              const lastAccessedAt = new Date(cache.last_accessed_at);
+              if (lastAccessedAt < cutoff) {
+                console.log(`Deleting cache: ${cache.key} (last accessed: ${cache.last_accessed_at})`);
+                await github.rest.actions.deleteActionsCacheById({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  cache_id: cache.id,
+                });
+              }
+            }

@@ -1,0 +1,128 @@
+name: Performance Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  schedule:
+    - cron: '0 4 * * *' # Daily at 4 AM UTC
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run benchmarks
+        run: |
+          go test -bench=. -benchmem -run=^$ ./... > benchmark_results.txt
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: benchmark_results.txt
+
+  load-test:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build test binaries
+        run: |
+          make build
+
+      - name: Install k6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install k6
+
+      - name: Run load tests
+        if: hashFiles('test/performance/**/*.js') != ''
+        run: |
+          if [ -d "test/performance" ]; then
+            for test_file in test/performance/*.js; do
+              echo "Running load test: $test_file"
+              k6 run "$test_file"
+            done
+          fi
+
+  memory-profile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install pprof tools
+        run: |
+          go install github.com/google/pprof@latest
+
+      - name: Run memory profiling
+        run: |
+          # Run tests with memory profiling
+          go test -memprofile=mem.prof -run=^$ ./...
+          
+          # Generate memory profile report
+          if [ -f mem.prof ]; then
+            go tool pprof -text mem.prof > memory_profile.txt
+          fi
+
+      - name: Upload memory profile
+        if: hashFiles('memory_profile.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: memory-profile
+          path: memory_profile.txt
+
+  cpu-profile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run CPU profiling
+        run: |
+          # Run tests with CPU profiling
+          go test -cpuprofile=cpu.prof -run=^$ ./...
+          
+          # Generate CPU profile report
+          if [ -f cpu.prof ]; then
+            go tool pprof -text cpu.prof > cpu_profile.txt
+          fi
+
+      - name: Upload CPU profile
+        if: hashFiles('cpu_profile.txt') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-profile
+          path: cpu_profile.txt

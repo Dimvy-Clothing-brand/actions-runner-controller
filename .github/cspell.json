@@ -1,0 +1,32 @@
+{
+  "extends": ["@cspell/dict-golang", "@cspell/dict-k8s"],
+  "words": [
+    "kubernetes",
+    "kubectl",
+    "kustomize",
+    "kubebuilder",
+    "ginkgo",
+    "gomega",
+    "goreleaser",
+    "cosign",
+    "syft",
+    "slsa",
+    "provenance",
+    "codecov",
+    "gosec",
+    "sarif",
+    "govulncheck",
+    "pprof",
+    "memprofile",
+    "cpuprofile"
+  ],
+  "ignorePaths": [
+    "*.json",
+    "*.yaml",
+    "*.yml",
+    "go.mod",
+    "go.sum",
+    "vendor/**",
+    "*.log"
+  ]
+}
