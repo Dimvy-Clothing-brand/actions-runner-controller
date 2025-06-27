@@ -1,0 +1,336 @@
+name: Manage Self-Hosted Runners
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform'
+        required: true
+        type: choice
+        options:
+          - scale-up
+          - scale-down
+          - restart
+          - update
+          - delete
+          - status
+        default: 'status'
+      runner_count:
+        description: 'Target number of runners (for scale operations)'
+        required: false
+        default: '2'
+        type: string
+      cluster:
+        description: 'Target cluster'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+        default: 'staging'
+      deployment_name:
+        description: 'Runner deployment name'
+        required: false
+        default: 'arc-runners'
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  DEPLOYMENT_NAME: ${{ github.event.inputs.deployment_name || 'arc-runners' }}
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      namespace: ${{ steps.config.outputs.namespace }}
+      kubectl_configured: ${{ steps.config.outputs.kubectl_configured }}
+    steps:
+      - name: Configure environment
+        id: config
+        run: |
+          if [ "${{ github.event.inputs.cluster }}" = "production" ]; then
+            echo "namespace=${{ vars.PRODUCTION_NAMESPACE || 'actions-runner-system' }}" >> $GITHUB_OUTPUT
+          else
+            echo "namespace=${{ vars.STAGING_NAMESPACE || 'actions-runner-system' }}" >> $GITHUB_OUTPUT
+          fi
+          echo "kubectl_configured=true" >> $GITHUB_OUTPUT
+
+      - name: Configure kubectl
+        run: |
+          # Configure kubectl for the target cluster
+          echo "Configuring kubectl for ${{ github.event.inputs.cluster }} cluster..."
+          # Placeholder for actual kubectl configuration
+
+  runner-status:
+    runs-on: ubuntu-latest
+    needs: setup
+    if: github.event.inputs.action == 'status' || github.event.inputs.action == ''
+    steps:
+      - name: Get runner status
+        run: |
+          NAMESPACE="${{ needs.setup.outputs.namespace }}"
+          
+          echo "## 📊 Runner Status Report"
+          echo ""
+          echo "**Cluster:** ${{ github.event.inputs.cluster }}"
+          echo "**Namespace:** $NAMESPACE"
+          echo "**Deployment:** ${{ env.DEPLOYMENT_NAME }}"
+          echo ""
+          
+          # Get RunnerDeployment status
+          echo "### RunnerDeployment Status:"
+          kubectl get runnerdeployments -n "$NAMESPACE" -o wide || echo "No RunnerDeployments found"
+          echo ""
+          
+          # Get individual runners
+          echo "### Individual Runners:"
+          kubectl get runners -n "$NAMESPACE" -o wide || echo "No Runners found"
+          echo ""
+          
+          # Get pods
+          echo "### Runner Pods:"
+          kubectl get pods -n "$NAMESPACE" -l app=actions-runner -o wide || echo "No runner pods found"
+          echo ""
+          
+          # Get HRA status if exists
+          echo "### Autoscaler Status:"
+          kubectl get hra -n "$NAMESPACE" -o wide || echo "No HorizontalRunnerAutoscaler found"
+          echo ""
+          
+          # Resource usage
+          echo "### Resource Usage:"
+          kubectl top pods -n "$NAMESPACE" -l app=actions-runner || echo "Metrics server not available"
+
+  scale-runners:
+    runs-on: ubuntu-latest
+    needs: setup
+    if: github.event.inputs.action == 'scale-up' || github.event.inputs.action == 'scale-down'
+    steps:
+      - name: Validate scale parameters
+        run: |
+          if ! [[ "${{ github.event.inputs.runner_count }}" =~ ^[0-9]+$ ]]; then
+            echo "Error: Runner count must be a number"
+            exit 1
+          fi
+          
+          CURRENT_REPLICAS=$(kubectl get runnerdeployment ${{ env.DEPLOYMENT_NAME }} \
+            -n ${{ needs.setup.outputs.namespace }} \
+            -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "0")
+          
+          echo "Current replicas: $CURRENT_REPLICAS"
+          echo "Target replicas: ${{ github.event.inputs.runner_count }}"
+
+      - name: Scale runners
+        run: |
+          NAMESPACE="${{ needs.setup.outputs.namespace }}"
+          TARGET_COUNT="${{ github.event.inputs.runner_count }}"
+          
+          echo "🔄 Scaling runners to $TARGET_COUNT replicas..."
+          
+          kubectl scale runnerdeployment ${{ env.DEPLOYMENT_NAME }} \
+            --replicas="$TARGET_COUNT" \
+            -n "$NAMESPACE"
+          
+          echo "✅ Scale command issued"
+          
+          # Wait for scaling to complete
+          echo "⏳ Waiting for scaling to complete..."
+          kubectl wait --for=condition=ready pod \
+            -l app=actions-runner \
+            -n "$NAMESPACE" \
+            --timeout=300s || echo "⚠️ Timeout waiting for pods to be ready"
+          
+          # Show final status
+          echo "📊 Final status:"
+          kubectl get runnerdeployment ${{ env.DEPLOYMENT_NAME }} -n "$NAMESPACE"
+          kubectl get runners -n "$NAMESPACE"
+
+  restart-runners:
+    runs-on: ubuntu-latest
+    needs: setup
+    if: github.event.inputs.action == 'restart'
+    steps:
+      - name: Restart runners
+        run: |
+          NAMESPACE="${{ needs.setup.outputs.namespace }}"
+          
+          echo "🔄 Restarting runners..."
+          
+          # Restart by updating the deployment with a timestamp annotation
+          kubectl patch runnerdeployment ${{ env.DEPLOYMENT_NAME }} \
+            -n "$NAMESPACE" \
+            -p '{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"'$(date -Iseconds)'"}}}}}'
+          
+          echo "✅ Restart initiated"
+          
+          # Wait for restart to complete
+          echo "⏳ Waiting for restart to complete..."
+          kubectl rollout status deployment ${{ env.DEPLOYMENT_NAME }} -n "$NAMESPACE" --timeout=300s || echo "⚠️ Timeout waiting for restart"
+          
+          # Show status
+          kubectl get runners -n "$NAMESPACE"
+          kubectl get pods -n "$NAMESPACE" -l app=actions-runner
+
+  update-runners:
+    runs-on: ubuntu-latest
+    needs: setup
+    if: github.event.inputs.action == 'update'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update runner image
+        run: |
+          NAMESPACE="${{ needs.setup.outputs.namespace }}"
+          NEW_IMAGE="${{ vars.RUNNER_BASE_IMAGE || 'summerwind/actions-runner' }}:${{ vars.RUNNER_TAG || 'latest' }}"
+          
+          echo "🔄 Updating runners to image: $NEW_IMAGE"
+          
+          # Update the image in RunnerDeployment
+          kubectl patch runnerdeployment ${{ env.DEPLOYMENT_NAME }} \
+            -n "$NAMESPACE" \
+            -p '{"spec":{"template":{"spec":{"image":"'$NEW_IMAGE'"}}}}'
+          
+          echo "✅ Update initiated"
+          
+          # Wait for update to complete
+          echo "⏳ Waiting for update to complete..."
+          kubectl rollout status deployment ${{ env.DEPLOYMENT_NAME }} -n "$NAMESPACE" --timeout=600s || echo "⚠️ Timeout waiting for update"
+          
+          # Verify new image
+          kubectl get runnerdeployment ${{ env.DEPLOYMENT_NAME }} -n "$NAMESPACE" -o jsonpath='{.spec.template.spec.image}'
+          echo ""
+          kubectl get pods -n "$NAMESPACE" -l app=actions-runner -o jsonpath='{.items[*].spec.containers[0].image}'
+
+  delete-runners:
+    runs-on: ubuntu-latest
+    needs: setup
+    if: github.event.inputs.action == 'delete'
+    steps:
+      - name: Confirm deletion
+        run: |
+          echo "⚠️ WARNING: This will delete all runners in the deployment!"
+          echo "Deployment: ${{ env.DEPLOYMENT_NAME }}"
+          echo "Namespace: ${{ needs.setup.outputs.namespace }}"
+          echo "Cluster: ${{ github.event.inputs.cluster }}"
+
+      - name: Delete runners
+        run: |
+          NAMESPACE="${{ needs.setup.outputs.namespace }}"
+          
+          echo "🗑️ Deleting runner deployment..."
+          
+          # Delete RunnerDeployment
+          kubectl delete runnerdeployment ${{ env.DEPLOYMENT_NAME }} -n "$NAMESPACE" || echo "RunnerDeployment not found"
+          
+          # Delete HRA if exists
+          kubectl delete hra ${{ env.DEPLOYMENT_NAME }}-autoscaler -n "$NAMESPACE" || echo "HRA not found"
+          
+          # Wait for cleanup
+          echo "⏳ Waiting for cleanup..."
+          sleep 30
+          
+          # Verify deletion
+          echo "📊 Verification:"
+          kubectl get runnerdeployment -n "$NAMESPACE" || echo "✅ No RunnerDeployments found"
+          kubectl get runners -n "$NAMESPACE" || echo "✅ No Runners found"
+          kubectl get pods -n "$NAMESPACE" -l app=actions-runner || echo "✅ No runner pods found"
+
+  health-check:
+    runs-on: ubuntu-latest
+    needs: [setup, runner-status]
+    if: always() && needs.setup.result == 'success'
+    steps:
+      - name: Comprehensive health check
+        run: |
+          NAMESPACE="${{ needs.setup.outputs.namespace }}"
+          
+          echo "## 🏥 Runner Health Check"
+          echo ""
+          
+          # Check controller health
+          echo "### Controller Health:"
+          CONTROLLER_READY=$(kubectl get pods -n "$NAMESPACE" -l app.kubernetes.io/name=actions-runner-controller -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "Unknown")
+          echo "Controller Ready: $CONTROLLER_READY"
+          
+          if [ "$CONTROLLER_READY" != "True" ]; then
+            echo "⚠️ Controller not ready, checking logs..."
+            kubectl logs -l app.kubernetes.io/name=actions-runner-controller -n "$NAMESPACE" --tail=10
+          fi
+          echo ""
+          
+          # Check runner health
+          echo "### Runner Health:"
+          TOTAL_RUNNERS=$(kubectl get runners -n "$NAMESPACE" --no-headers 2>/dev/null | wc -l)
+          READY_RUNNERS=$(kubectl get runners -n "$NAMESPACE" -o jsonpath='{.items[?(@.status.phase=="Running")].metadata.name}' 2>/dev/null | wc -w)
+          
+          echo "Total Runners: $TOTAL_RUNNERS"
+          echo "Ready Runners: $READY_RUNNERS"
+          
+          if [ "$TOTAL_RUNNERS" -gt 0 ] && [ "$READY_RUNNERS" -lt "$TOTAL_RUNNERS" ]; then
+            echo "⚠️ Some runners are not ready:"
+            kubectl get runners -n "$NAMESPACE" | grep -v Running || echo "All runners are running"
+          fi
+          echo ""
+          
+          # Check resource usage
+          echo "### Resource Usage:"
+          kubectl top nodes 2>/dev/null | head -5 || echo "Node metrics not available"
+          echo ""
+          kubectl top pods -n "$NAMESPACE" -l app=actions-runner 2>/dev/null | head -10 || echo "Pod metrics not available"
+          echo ""
+          
+          # Check events
+          echo "### Recent Events:"
+          kubectl get events -n "$NAMESPACE" --sort-by='.lastTimestamp' | tail -5 || echo "No recent events"
+
+  generate-report:
+    runs-on: ubuntu-latest
+    needs: [setup, runner-status, health-check]
+    if: always()
+    steps:
+      - name: Generate management report
+        run: |
+          echo "## 📋 Runner Management Report"
+          echo ""
+          echo "**Action Performed:** ${{ github.event.inputs.action }}"
+          echo "**Timestamp:** $(date -u)"
+          echo "**Cluster:** ${{ github.event.inputs.cluster }}"
+          echo "**Namespace:** ${{ needs.setup.outputs.namespace }}"
+          echo "**Deployment:** ${{ env.DEPLOYMENT_NAME }}"
+          echo ""
+          
+          echo "### 🔗 Useful Commands:"
+          echo "\`\`\`bash"
+          echo "# View all runners"
+          echo "kubectl get runners -n ${{ needs.setup.outputs.namespace }}"
+          echo ""
+          echo "# Scale runners"
+          echo "kubectl scale runnerdeployment ${{ env.DEPLOYMENT_NAME }} --replicas=N -n ${{ needs.setup.outputs.namespace }}"
+          echo ""
+          echo "# Check logs"
+          echo "kubectl logs -l app=actions-runner -n ${{ needs.setup.outputs.namespace }} --tail=50"
+          echo ""
+          echo "# Restart runners"
+          echo "kubectl rollout restart deployment ${{ env.DEPLOYMENT_NAME }} -n ${{ needs.setup.outputs.namespace }}"
+          echo ""
+          echo "# Delete runners"
+          echo "kubectl delete runnerdeployment ${{ env.DEPLOYMENT_NAME }} -n ${{ needs.setup.outputs.namespace }}"
+          echo "\`\`\`"
+          echo ""
+          
+          echo "### 📊 Monitoring Links:"
+          echo "- **Metrics:** kubectl port-forward svc/controller-manager-metrics-service 8080:8080 -n ${{ needs.setup.outputs.namespace }}"
+          echo "- **Grafana:** ${{ vars.GRAFANA_URL || 'Configure GRAFANA_URL variable' }}"
+          echo "- **Prometheus:** ${{ vars.PROMETHEUS_URL || 'Configure PROMETHEUS_URL variable' }}"
+          echo ""
+          
+          echo "### 🚨 Troubleshooting:"
+          echo "If runners are not working:"
+          echo "1. Check GitHub token permissions"
+          echo "2. Verify network connectivity"
+          echo "3. Check controller logs"
+          echo "4. Validate RBAC permissions"
+          echo "5. Ensure sufficient cluster resources"

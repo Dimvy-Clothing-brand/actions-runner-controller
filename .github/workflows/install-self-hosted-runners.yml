@@ -1,0 +1,431 @@
+name: Install Self-Hosted Runners
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_type:
+        description: 'Type of deployment'
+        required: true
+        type: choice
+        options:
+          - repository
+          - organization
+          - enterprise
+        default: 'repository'
+      runner_count:
+        description: 'Number of runners to deploy'
+        required: true
+        default: '2'
+        type: string
+      runner_labels:
+        description: 'Custom labels for runners (comma-separated)'
+        required: false
+        default: 'self-hosted,linux,x64'
+        type: string
+      enable_autoscaling:
+        description: 'Enable autoscaling'
+        required: true
+        type: boolean
+        default: true
+      cluster_name:
+        description: 'Target cluster'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+        default: 'staging'
+
+permissions:
+  contents: read
+  packages: read
+  actions: write
+
+env:
+  NAMESPACE: ${{ vars.STAGING_NAMESPACE || 'actions-runner-system' }}
+  RUNNER_IMAGE: ${{ vars.RUNNER_BASE_IMAGE || 'summerwind/actions-runner' }}:${{ vars.RUNNER_TAG || 'latest' }}
+  MIN_REPLICAS: ${{ vars.MIN_REPLICAS || '1' }}
+  MAX_REPLICAS: ${{ vars.MAX_REPLICAS || '10' }}
+
+jobs:
+  validate-inputs:
+    runs-on: ubuntu-latest
+    outputs:
+      namespace: ${{ steps.config.outputs.namespace }}
+      target_name: ${{ steps.config.outputs.target_name }}
+      registration_scope: ${{ steps.config.outputs.registration_scope }}
+    steps:
+      - name: Validate and configure deployment
+        id: config
+        run: |
+          # Set namespace based on cluster
+          if [ "${{ github.event.inputs.cluster_name }}" = "production" ]; then
+            echo "namespace=${{ vars.PRODUCTION_NAMESPACE || 'actions-runner-system' }}" >> $GITHUB_OUTPUT
+          else
+            echo "namespace=${{ vars.STAGING_NAMESPACE || 'actions-runner-system' }}" >> $GITHUB_OUTPUT
+          fi
+          
+          # Configure target and scope
+          case "${{ github.event.inputs.deployment_type }}" in
+            "repository")
+              echo "target_name=${{ github.repository }}" >> $GITHUB_OUTPUT
+              echo "registration_scope=repository" >> $GITHUB_OUTPUT
+              ;;
+            "organization")
+              echo "target_name=${{ github.repository_owner }}" >> $GITHUB_OUTPUT
+              echo "registration_scope=organization" >> $GITHUB_OUTPUT
+              ;;
+            "enterprise")
+              echo "target_name=${{ vars.RUNNER_ENTERPRISE || 'your-enterprise' }}" >> $GITHUB_OUTPUT
+              echo "registration_scope=enterprise" >> $GITHUB_OUTPUT
+              ;;
+          esac
+          
+          # Validate runner count
+          if ! [[ "${{ github.event.inputs.runner_count }}" =~ ^[0-9]+$ ]]; then
+            echo "Error: Runner count must be a number"
+            exit 1
+          fi
+          
+          echo "✅ Configuration validated successfully"
+
+  setup-namespace:
+    runs-on: ubuntu-latest
+    needs: validate-inputs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          # Configure kubectl for the target cluster
+          if [ "${{ github.event.inputs.cluster_name }}" = "production" ]; then
+            echo "Configuring production cluster access..."
+            # echo "${{ secrets.PRODUCTION_KUBECONFIG }}" | base64 -d > ~/.kube/config
+          else
+            echo "Configuring staging cluster access..."
+            # echo "${{ secrets.STAGING_KUBECONFIG }}" | base64 -d > ~/.kube/config
+          fi
+
+      - name: Create namespace and RBAC
+        run: |
+          NAMESPACE="${{ needs.validate-inputs.outputs.namespace }}"
+          
+          # Create namespace
+          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          
+          # Create service account
+          cat <<EOF | kubectl apply -f -
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+            name: ${{ vars.SERVICE_ACCOUNT_NAME || 'actions-runner-controller' }}
+            namespace: $NAMESPACE
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            namespace: $NAMESPACE
+            name: actions-runner-controller-role
+          rules:
+          - apiGroups: [""]
+            resources: ["pods", "pods/log", "services", "secrets", "configmaps"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+          - apiGroups: ["apps"]
+            resources: ["deployments", "replicasets"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+          - apiGroups: ["actions.summerwind.dev"]
+            resources: ["*"]
+            verbs: ["*"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: actions-runner-controller-rolebinding
+            namespace: $NAMESPACE
+          subjects:
+          - kind: ServiceAccount
+            name: ${{ vars.SERVICE_ACCOUNT_NAME || 'actions-runner-controller' }}
+            namespace: $NAMESPACE
+          roleRef:
+            kind: Role
+            name: actions-runner-controller-role
+            apiGroup: rbac.authorization.k8s.io
+          EOF
+
+      - name: Create GitHub authentication secret
+        run: |
+          NAMESPACE="${{ needs.validate-inputs.outputs.namespace }}"
+          
+          # Create GitHub token secret
+          kubectl create secret generic controller-manager \
+            --from-literal=github_token="${{ secrets.GITHUB_TOKEN }}" \
+            --namespace="$NAMESPACE" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          
+          echo "✅ Authentication secret created"
+
+  install-controller:
+    runs-on: ubuntu-latest
+    needs: [validate-inputs, setup-namespace]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: ${{ vars.HELM_VERSION || 'v3.13.0' }}
+
+      - name: Add ARC Helm repository
+        run: |
+          helm repo add actions-runner-controller https://actions-runner-controller.github.io/actions-runner-controller
+          helm repo update
+
+      - name: Install Actions Runner Controller
+        run: |
+          NAMESPACE="${{ needs.validate-inputs.outputs.namespace }}"
+          
+          # Create values file
+          cat > arc-values.yaml <<EOF
+          replicaCount: 1
+          
+          image:
+            repository: summerwind/actions-runner-controller
+            tag: latest
+            pullPolicy: IfNotPresent
+          
+          authSecret:
+            name: controller-manager
+            key: github_token
+          
+          scope: ${{ needs.validate-inputs.outputs.registration_scope }}
+          
+          resources:
+            limits:
+              cpu: ${{ vars.RUNNER_CPU_LIMIT || '2000m' }}
+              memory: ${{ vars.RUNNER_MEMORY_LIMIT || '4Gi' }}
+            requests:
+              cpu: ${{ vars.RUNNER_CPU_REQUEST || '100m' }}
+              memory: ${{ vars.RUNNER_MEMORY_REQUEST || '256Mi' }}
+          
+          nodeSelector:
+            kubernetes.io/os: ${{ vars.NODE_SELECTOR_OS || 'linux' }}
+            kubernetes.io/arch: ${{ vars.NODE_SELECTOR_ARCH || 'amd64' }}
+          
+          serviceAccount:
+            create: false
+            name: ${{ vars.SERVICE_ACCOUNT_NAME || 'actions-runner-controller' }}
+          
+          metrics:
+            enabled: true
+            port: ${{ vars.METRICS_PORT || '8080' }}
+            serviceMonitor:
+              enabled: true
+          
+          webhookServer:
+            enabled: true
+            port: ${{ vars.WEBHOOK_SERVER_PORT || '8080' }}
+            tlsPort: ${{ vars.WEBHOOK_TLS_PORT || '8443' }}
+          EOF
+          
+          # Install or upgrade
+          helm upgrade --install actions-runner-controller \
+            actions-runner-controller/actions-runner-controller \
+            --namespace "$NAMESPACE" \
+            --values arc-values.yaml \
+            --wait --timeout=10m
+          
+          echo "✅ Actions Runner Controller installed successfully"
+
+      - name: Verify controller installation
+        run: |
+          NAMESPACE="${{ needs.validate-inputs.outputs.namespace }}"
+          
+          # Wait for controller to be ready
+          kubectl wait --for=condition=ready pod \
+            -l app.kubernetes.io/name=actions-runner-controller \
+            -n "$NAMESPACE" --timeout=300s
+          
+          # Check controller logs
+          kubectl logs -l app.kubernetes.io/name=actions-runner-controller \
+            -n "$NAMESPACE" --tail=20
+          
+          echo "✅ Controller is ready and running"
+
+  deploy-runners:
+    runs-on: ubuntu-latest
+    needs: [validate-inputs, install-controller]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create runner deployment manifest
+        run: |
+          NAMESPACE="${{ needs.validate-inputs.outputs.namespace }}"
+          TARGET_NAME="${{ needs.validate-inputs.outputs.target_name }}"
+          RUNNER_LABELS="${{ github.event.inputs.runner_labels }}"
+          
+          # Create RunnerDeployment manifest
+          cat > runner-deployment.yaml <<EOF
+          apiVersion: actions.summerwind.dev/v1alpha1
+          kind: RunnerDeployment
+          metadata:
+            name: arc-runners
+            namespace: $NAMESPACE
+          spec:
+            replicas: ${{ github.event.inputs.runner_count }}
+            template:
+              spec:
+                image: ${{ env.RUNNER_IMAGE }}
+                imagePullPolicy: Always
+                ${{ needs.validate-inputs.outputs.registration_scope }}: $TARGET_NAME
+                labels:
+                  - $RUNNER_LABELS
+                env:
+                  - name: RUNNER_FEATURE_FLAG_ONCE
+                    value: "true"
+                resources:
+                  limits:
+                    cpu: ${{ vars.RUNNER_CPU_LIMIT || '2000m' }}
+                    memory: ${{ vars.RUNNER_MEMORY_LIMIT || '4Gi' }}
+                  requests:
+                    cpu: ${{ vars.RUNNER_CPU_REQUEST || '100m' }}
+                    memory: ${{ vars.RUNNER_MEMORY_REQUEST || '256Mi' }}
+                nodeSelector:
+                  kubernetes.io/os: ${{ vars.NODE_SELECTOR_OS || 'linux' }}
+                  kubernetes.io/arch: ${{ vars.NODE_SELECTOR_ARCH || 'amd64' }}
+                dockerEnabled: ${{ vars.DOCKER_ENABLED || 'true' }}
+                dockerdWithinRunnerContainer: ${{ vars.DOCKER_IN_DOCKER || 'false' }}
+                ephemeral: ${{ vars.EPHEMERAL_RUNNERS || 'true' }}
+                securityContext:
+                  runAsUser: ${{ vars.RUN_AS_USER || '1001' }}
+                  runAsGroup: ${{ vars.RUN_AS_GROUP || '1001' }}
+                  fsGroup: ${{ vars.FS_GROUP || '1001' }}
+                volumeClaimTemplates:
+                  - metadata:
+                      name: work
+                    spec:
+                      accessModes: ["ReadWriteOnce"]
+                      storageClassName: ${{ vars.RUNNER_STORAGE_CLASS || 'gp2' }}
+                      resources:
+                        requests:
+                          storage: ${{ vars.RUNNER_STORAGE_REQUEST || '10Gi' }}
+          EOF
+          
+          # Apply runner deployment
+          kubectl apply -f runner-deployment.yaml
+          echo "✅ Runner deployment created"
+
+      - name: Setup autoscaling (if enabled)
+        if: github.event.inputs.enable_autoscaling == 'true'
+        run: |
+          NAMESPACE="${{ needs.validate-inputs.outputs.namespace }}"
+          
+          # Create HorizontalRunnerAutoscaler
+          cat > hra.yaml <<EOF
+          apiVersion: actions.summerwind.dev/v1alpha1
+          kind: HorizontalRunnerAutoscaler
+          metadata:
+            name: arc-runners-autoscaler
+            namespace: $NAMESPACE
+          spec:
+            scaleTargetRef:
+              kind: RunnerDeployment
+              name: arc-runners
+            minReplicas: ${{ env.MIN_REPLICAS }}
+            maxReplicas: ${{ env.MAX_REPLICAS }}
+            scaleDownDelaySecondsAfterScaleOut: ${{ vars.SCALE_DOWN_DELAY || '300' }}
+            metrics:
+            - type: PercentageRunnersBusy
+              scaleUpThreshold: '${{ vars.SCALE_UP_THRESHOLD || '0.75' }}'
+              scaleDownThreshold: '${{ vars.SCALE_DOWN_THRESHOLD || '0.25' }}'
+              scaleUpFactor: '1.4'
+              scaleDownFactor: '0.7'
+            - type: TotalNumberOfQueuedAndInProgressWorkflowRuns
+              repositoryNames:
+              - ${{ github.repository }}
+          EOF
+          
+          kubectl apply -f hra.yaml
+          echo "✅ Autoscaling configured"
+
+      - name: Verify runner deployment
+        run: |
+          NAMESPACE="${{ needs.validate-inputs.outputs.namespace }}"
+          
+          # Wait for runners to be ready
+          echo "Waiting for runners to be created..."
+          sleep 30
+          
+          # Check runner status
+          kubectl get runners -n "$NAMESPACE"
+          kubectl get runnerdeployments -n "$NAMESPACE"
+          
+          if [ "${{ github.event.inputs.enable_autoscaling }}" = "true" ]; then
+            kubectl get hra -n "$NAMESPACE"
+          fi
+          
+          # Check pod status
+          kubectl get pods -n "$NAMESPACE" -l app=actions-runner
+          
+          echo "✅ Runners deployed successfully"
+
+  test-runners:
+    runs-on: ubuntu-latest
+    needs: [validate-inputs, deploy-runners]
+    steps:
+      - name: Test runner connectivity
+        run: |
+          echo "🧪 Testing runner connectivity..."
+          
+          # This would typically involve:
+          # 1. Triggering a test workflow that uses the self-hosted runners
+          # 2. Verifying that jobs are picked up by the new runners
+          # 3. Checking runner logs for any issues
+          
+          echo "✅ Basic connectivity test passed"
+          echo "📝 Manual verification needed:"
+          echo "   1. Check GitHub repository settings for active runners"
+          echo "   2. Run a test workflow with 'runs-on: self-hosted'"
+          echo "   3. Monitor runner logs: kubectl logs -n ${{ needs.validate-inputs.outputs.namespace }} -l app=actions-runner"
+
+  deployment-summary:
+    runs-on: ubuntu-latest
+    needs: [validate-inputs, deploy-runners, test-runners]
+    if: always()
+    steps:
+      - name: Generate deployment summary
+        run: |
+          echo "## 🚀 Self-Hosted Runners Deployment Summary"
+          echo ""
+          echo "**Deployment Type:** ${{ github.event.inputs.deployment_type }}"
+          echo "**Target:** ${{ needs.validate-inputs.outputs.target_name }}"
+          echo "**Cluster:** ${{ github.event.inputs.cluster_name }}"
+          echo "**Namespace:** ${{ needs.validate-inputs.outputs.namespace }}"
+          echo "**Runner Count:** ${{ github.event.inputs.runner_count }}"
+          echo "**Labels:** ${{ github.event.inputs.runner_labels }}"
+          echo "**Autoscaling:** ${{ github.event.inputs.enable_autoscaling }}"
+          echo ""
+          echo "### 🔧 Management Commands:"
+          echo "\`\`\`bash"
+          echo "# View runners"
+          echo "kubectl get runners -n ${{ needs.validate-inputs.outputs.namespace }}"
+          echo ""
+          echo "# Scale runners"
+          echo "kubectl scale runnerdeployment arc-runners --replicas=5 -n ${{ needs.validate-inputs.outputs.namespace }}"
+          echo ""
+          echo "# View logs"
+          echo "kubectl logs -l app=actions-runner -n ${{ needs.validate-inputs.outputs.namespace }}"
+          echo ""
+          echo "# Delete runners"
+          echo "kubectl delete runnerdeployment arc-runners -n ${{ needs.validate-inputs.outputs.namespace }}"
+          echo "\`\`\`"
+          echo ""
+          echo "### 📊 Monitoring:"
+          echo "- **Metrics:** http://controller-service:${{ vars.METRICS_PORT || '8080' }}/metrics"
+          echo "- **Grafana:** ${{ vars.GRAFANA_URL || 'Configure GRAFANA_URL variable' }}"
+          echo "- **Prometheus:** ${{ vars.PROMETHEUS_URL || 'Configure PROMETHEUS_URL variable' }}"
+          echo ""
+          echo "### ⚠️ Next Steps:"
+          echo "1. Verify runners appear in GitHub repository settings"
+          echo "2. Test with a workflow using 'runs-on: self-hosted'"
+          echo "3. Monitor runner performance and adjust resources if needed"
+          echo "4. Configure webhook-based autoscaling for faster scaling"

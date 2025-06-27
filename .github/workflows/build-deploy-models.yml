@@ -36,8 +36,38 @@ permissions:
   id-token: write
 
 env:
-  REGISTRY: ghcr.io
+  # Application Configuration
+  APP_NAME: ${{ vars.APP_NAME || 'actions-runner-controller' }}
+  PYTHON_VERSION: ${{ vars.PYTHON_VERSION || '3.11' }}
+  
+  # Container Configuration
+  REGISTRY: ${{ vars.REGISTRY || 'ghcr.io' }}
+  MODELS_IMAGE: ${{ vars.MODELS_IMAGE || 'actions-runner-models' }}
   IMAGE_NAME: ${{ github.repository }}
+  
+  # Model Configuration
+  MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI || 'sqlite:///mlflow.db' }}
+  DEFAULT_MODEL_VERSION: ${{ vars.DEFAULT_MODEL_VERSION || 'latest' }}
+  
+  # Deployment Configuration
+  MODEL_NAMESPACE: ${{ vars.MODEL_NAMESPACE || 'model-serving' }}
+  STAGING_URL: ${{ vars.STAGING_MODEL_URL || 'https://models-staging.example.com' }}
+  PRODUCTION_URL: ${{ vars.PRODUCTION_MODEL_URL || 'https://models.example.com' }}
+  
+  # Resource Configuration
+  MODEL_CPU_REQUEST: ${{ vars.MODEL_CPU_REQUEST || '100m' }}
+  MODEL_CPU_LIMIT: ${{ vars.MODEL_CPU_LIMIT || '500m' }}
+  MODEL_MEMORY_REQUEST: ${{ vars.MODEL_MEMORY_REQUEST || '256Mi' }}
+  MODEL_MEMORY_LIMIT: ${{ vars.MODEL_MEMORY_LIMIT || '512Mi' }}
+  
+  # Scaling Configuration
+  MODEL_MIN_REPLICAS: ${{ vars.MODEL_MIN_REPLICAS || '2' }}
+  MODEL_MAX_REPLICAS: ${{ vars.MODEL_MAX_REPLICAS || '10' }}
+  
+  # Quality Gates
+  CODE_COVERAGE_THRESHOLD: ${{ vars.CODE_COVERAGE_THRESHOLD || '80' }}
+  MODEL_ACCURACY_THRESHOLD: ${{ vars.MODEL_ACCURACY_THRESHOLD || '0.85' }}
+  MODEL_LATENCY_THRESHOLD: ${{ vars.MODEL_LATENCY_THRESHOLD || '500' }}
 
 jobs:
   detect-changes:
@@ -67,13 +97,14 @@ jobs:
     runs-on: ubuntu-latest
     needs: detect-changes
     if: needs.detect-changes.outputs.python == 'true' || needs.detect-changes.outputs.requirements == 'true'
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
-          python-version: '3.11'
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: 'pip'
 
       - name: Install dependencies
@@ -99,6 +130,16 @@ jobs:
       - name: Run tests
         run: |
           pytest --cov=. --cov-report=xml --cov-report=html
+
+      - name: Check coverage threshold
+        run: |
+          COVERAGE=$(python -c "import xml.etree.ElementTree as ET; tree = ET.parse('coverage.xml'); print(float(tree.getroot().attrib['line-rate']) * 100)")
+          THRESHOLD=${{ env.CODE_COVERAGE_THRESHOLD }}
+          echo "Coverage: ${COVERAGE}%, Threshold: ${THRESHOLD}%"
+          if (( $(echo "$COVERAGE < $THRESHOLD" | bc -l) )); then
+            echo "Coverage ${COVERAGE}% is below threshold ${THRESHOLD}%"
+            exit 1
+          fi
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
@@ -356,11 +397,12 @@ jobs:
           kind: Deployment
           metadata:
             name: model-serving
-            namespace: model-serving
+            namespace: ${{ env.MODEL_NAMESPACE }}
             labels:
               app: model-serving
+              version: ${{ github.sha }}
           spec:
-            replicas: 2
+            replicas: ${{ env.MODEL_MIN_REPLICAS }}
             selector:
               matchLabels:
                 app: model-serving
@@ -368,57 +410,107 @@ jobs:
               metadata:
                 labels:
                   app: model-serving
+                  version: ${{ github.sha }}
+                annotations:
+                  prometheus.io/scrape: "true"
+                  prometheus.io/port: "8000"
+                  prometheus.io/path: "/metrics"
               spec:
                 containers:
                 - name: model-server
                   image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-models:latest
                   ports:
                   - containerPort: 8000
+                    name: http
                   env:
                   - name: MODEL_VERSION
                     value: "${{ github.sha }}"
+                  - name: APP_NAME
+                    value: "${{ env.APP_NAME }}"
+                  - name: ENVIRONMENT
+                    value: "staging"
                   resources:
                     requests:
-                      cpu: 100m
-                      memory: 256Mi
+                      cpu: ${{ env.MODEL_CPU_REQUEST }}
+                      memory: ${{ env.MODEL_MEMORY_REQUEST }}
                     limits:
-                      cpu: 500m
-                      memory: 512Mi
+                      cpu: ${{ env.MODEL_CPU_LIMIT }}
+                      memory: ${{ env.MODEL_MEMORY_LIMIT }}
                   livenessProbe:
                     httpGet:
                       path: /health
                       port: 8000
                     initialDelaySeconds: 30
                     periodSeconds: 10
+                    timeoutSeconds: 5
+                    failureThreshold: 3
                   readinessProbe:
                     httpGet:
                       path: /health
                       port: 8000
                     initialDelaySeconds: 5
                     periodSeconds: 5
+                    timeoutSeconds: 3
+                    failureThreshold: 3
           ---
           apiVersion: v1
           kind: Service
           metadata:
             name: model-serving-service
-            namespace: model-serving
+            namespace: ${{ env.MODEL_NAMESPACE }}
+            labels:
+              app: model-serving
           spec:
             selector:
               app: model-serving
             ports:
             - port: 80
               targetPort: 8000
+              name: http
+            type: ClusterIP
+          ---
+          apiVersion: autoscaling/v2
+          kind: HorizontalPodAutoscaler
+          metadata:
+            name: model-serving-hpa
+            namespace: ${{ env.MODEL_NAMESPACE }}
+          spec:
+            scaleTargetRef:
+              apiVersion: apps/v1
+              kind: Deployment
+              name: model-serving
+            minReplicas: ${{ env.MODEL_MIN_REPLICAS }}
+            maxReplicas: ${{ env.MODEL_MAX_REPLICAS }}
+            metrics:
+            - type: Resource
+              resource:
+                name: cpu
+                target:
+                  type: Utilization
+                  averageUtilization: 70
+            - type: Resource
+              resource:
+                name: memory
+                target:
+                  type: Utilization
+                  averageUtilization: 80
           ---
           apiVersion: networking.k8s.io/v1
           kind: Ingress
           metadata:
             name: model-serving-ingress
-            namespace: model-serving
+            namespace: ${{ env.MODEL_NAMESPACE }}
             annotations:
               nginx.ingress.kubernetes.io/rewrite-target: /
+              nginx.ingress.kubernetes.io/ssl-redirect: "true"
+              cert-manager.io/cluster-issuer: "letsencrypt-prod"
           spec:
+            tls:
+            - hosts:
+              - ${{ env.STAGING_URL }}
+              secretName: model-serving-tls
             rules:
-            - host: models-staging.example.com
+            - host: ${{ env.STAGING_URL }}
               http:
                 paths:
                 - path: /

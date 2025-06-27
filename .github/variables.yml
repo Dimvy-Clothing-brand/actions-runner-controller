@@ -1,0 +1,231 @@
+name: Environment Variables Configuration
+
+# Global variables for all workflows
+variables:
+  # ================================
+  # APPLICATION CONFIGURATION
+  # ================================
+  APP_NAME: "actions-runner-controller"
+  APP_VERSION: "2.11.0"
+  APP_DESCRIPTION: "Kubernetes controller for GitHub Actions self-hosted runners"
+  ORGANIZATION: "actions"
+  
+  # ================================
+  # RUNTIME VERSIONS
+  # ================================
+  GO_VERSION: "1.21"
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "20"
+  HELM_VERSION: "3.13.0"
+  KUBECTL_VERSION: "1.28.0"
+  DOCKER_VERSION: "24.0.0"
+  COSIGN_VERSION: "2.2.0"
+  SYFT_VERSION: "0.95.0"
+  GRYPE_VERSION: "0.74.0"
+  
+  # ================================
+  # CONTAINER REGISTRY CONFIGURATION
+  # ================================
+  REGISTRY: "ghcr.io"
+  REGISTRY_NAMESPACE: "actions"
+  REGISTRY_USERNAME: "${{ github.actor }}"
+  
+  # ================================
+  # IMAGE CONFIGURATION
+  # ================================
+  CONTROLLER_IMAGE: "actions-runner-controller"
+  WEBHOOK_IMAGE: "actions-runner-webhook"
+  MODELS_IMAGE: "actions-runner-models"
+  LISTENER_IMAGE: "gha-runner-listener"
+  METRICS_SERVER_IMAGE: "actions-metrics-server"
+  
+  # Base Images
+  GO_BASE_IMAGE: "golang:1.21-alpine"
+  PYTHON_BASE_IMAGE: "python:3.11-slim"
+  RUNNER_BASE_IMAGE: "ubuntu:22.04"
+  DISTROLESS_BASE: "gcr.io/distroless/static:nonroot"
+  
+  # ================================
+  # KUBERNETES CONFIGURATION
+  # ================================
+  CONTROLLER_NAMESPACE: "actions-runner-system"
+  MODEL_NAMESPACE: "model-serving"
+  MONITORING_NAMESPACE: "monitoring"
+  WEBHOOK_NAMESPACE: "webhook-system"
+  CERT_MANAGER_NAMESPACE: "cert-manager"
+  
+  # Service Names
+  CONTROLLER_SERVICE: "actions-runner-controller"
+  WEBHOOK_SERVICE: "actions-runner-webhook"
+  METRICS_SERVICE: "actions-metrics-server"
+  MODEL_SERVICE: "model-serving-api"
+  
+  # ================================
+  # MODEL/ML CONFIGURATION
+  # ================================
+  MLFLOW_TRACKING_URI: "sqlite:///mlflow.db"
+  MODEL_REGISTRY_URI: "sqlite:///models.db"
+  DEFAULT_MODEL_VERSION: "latest"
+  MODEL_ARTIFACT_STORE: "s3://models-artifacts"
+  MODEL_SERVING_PORT: "8080"
+  MODEL_METRICS_PORT: "9090"
+  
+  # ML Framework Versions
+  MLFLOW_VERSION: "2.8.1"
+  SCIKIT_LEARN_VERSION: "1.3.2"
+  PANDAS_VERSION: "2.1.4"
+  NUMPY_VERSION: "1.24.4"
+  FASTAPI_VERSION: "0.104.1"
+  
+  # ================================
+  # DEPLOYMENT CONFIGURATION
+  # ================================
+  STAGING_CLUSTER: "staging-cluster"
+  PRODUCTION_CLUSTER: "production-cluster"
+  CANARY_CLUSTER: "canary-cluster"
+  
+  # Environment URLs
+  STAGING_URL: "https://staging.actions-runner.example.com"
+  PRODUCTION_URL: "https://actions-runner.example.com"
+  API_BASE_URL: "https://api.actions-runner.example.com"
+  
+  # ================================
+  # MONITORING CONFIGURATION
+  # ================================
+  GRAFANA_URL: "https://grafana.monitoring.example.com"
+  PROMETHEUS_URL: "https://prometheus.monitoring.example.com"
+  JAEGER_URL: "https://jaeger.monitoring.example.com"
+  ALERT_WEBHOOK_URL: "https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK"
+  
+  # Monitoring Ports
+  METRICS_PORT: "8080"
+  HEALTH_PORT: "8081"
+  PROFILING_PORT: "6060"
+  
+  # ================================
+  # SECURITY CONFIGURATION
+  # ================================
+  SECURITY_SCAN_ENABLED: "true"
+  VULNERABILITY_THRESHOLD: "HIGH"
+  CODE_COVERAGE_THRESHOLD: "80"
+  GOSEC_SEVERITY: "medium"
+  SNYK_SEVERITY: "high"
+  
+  # Security Tools Versions
+  TRIVY_VERSION: "0.47.0"
+  GOSEC_VERSION: "2.18.2"
+  NANCY_VERSION: "1.0.42"
+  
+  # ================================
+  # PERFORMANCE CONFIGURATION
+  # ================================
+  BUILD_TIMEOUT: "30m"
+  TEST_TIMEOUT: "15m"
+  DEPLOY_TIMEOUT: "10m"
+  INTEGRATION_TEST_TIMEOUT: "20m"
+  E2E_TEST_TIMEOUT: "45m"
+  
+  # Resource Limits
+  BUILD_CPU_LIMIT: "2"
+  BUILD_MEMORY_LIMIT: "4Gi"
+  TEST_CPU_LIMIT: "1"
+  TEST_MEMORY_LIMIT: "2Gi"
+  
+  # ================================
+  # FEATURE FLAGS
+  # ================================
+  ENABLE_A_B_TESTING: "true"
+  ENABLE_DRIFT_DETECTION: "true"
+  ENABLE_PERFORMANCE_MONITORING: "true"
+  ENABLE_AUTO_SCALING: "true"
+  ENABLE_BLUE_GREEN_DEPLOYMENT: "true"
+  ENABLE_CANARY_DEPLOYMENT: "false"
+  ENABLE_CHAOS_ENGINEERING: "false"
+  ENABLE_SECURITY_SCANNING: "true"
+  
+  # ================================
+  # SCALING CONFIGURATION
+  # ================================
+  MIN_REPLICAS: "2"
+  MAX_REPLICAS: "10"
+  CANARY_REPLICAS: "1"
+  CPU_THRESHOLD: "70"
+  MEMORY_THRESHOLD: "80"
+  REQUEST_THRESHOLD: "1000"
+  
+  # HPA Configuration
+  HPA_MIN_REPLICAS: "2"
+  HPA_MAX_REPLICAS: "20"
+  HPA_TARGET_CPU: "70"
+  HPA_TARGET_MEMORY: "80"
+  
+  # ================================
+  # CI/CD CONFIGURATION
+  # ================================
+  PARALLEL_JOBS: "4"
+  CACHE_VERSION: "v1"
+  ARTIFACT_RETENTION_DAYS: "30"
+  LOG_LEVEL: "info"
+  
+  # Test Configuration
+  UNIT_TEST_COVERAGE_MIN: "80"
+  INTEGRATION_TEST_COVERAGE_MIN: "70"
+  E2E_TEST_RETRIES: "3"
+  
+  # ================================
+  # DEPENDENCY MANAGEMENT
+  # ================================
+  RENOVATE_ENABLED: "true"
+  DEPENDABOT_ENABLED: "true"
+  AUTO_MERGE_MINOR: "true"
+  AUTO_MERGE_PATCH: "true"
+  
+  # Update Schedules
+  GO_UPDATE_SCHEDULE: "weekly"
+  DOCKER_UPDATE_SCHEDULE: "daily"
+  ACTIONS_UPDATE_SCHEDULE: "weekly"
+  
+  # ================================
+  # NOTIFICATION CONFIGURATION
+  # ================================
+  SLACK_CHANNEL: "#actions-runner-alerts"
+  EMAIL_NOTIFICATIONS: "team@example.com"
+  TEAMS_WEBHOOK: ""
+  DISCORD_WEBHOOK: ""
+  
+  # Notification Conditions
+  NOTIFY_ON_FAILURE: "true"
+  NOTIFY_ON_SUCCESS: "false"
+  NOTIFY_ON_SECURITY_ISSUES: "true"
+  NOTIFY_ON_PERFORMANCE_DEGRADATION: "true"
+  
+  # ================================
+  # COMPLIANCE & GOVERNANCE
+  # ================================
+  COMPLIANCE_ENABLED: "true"
+  AUDIT_LOGGING: "true"
+  POLICY_ENFORCEMENT: "true"
+  LICENSE_SCANNING: "true"
+  
+  # Compliance Standards
+  SOC2_COMPLIANCE: "true"
+  GDPR_COMPLIANCE: "true"
+  HIPAA_COMPLIANCE: "false"
+  
+  # ================================
+  # ENVIRONMENT SPECIFIC OVERRIDES
+  # ================================
+  # Development
+  DEV_LOG_LEVEL: "debug"
+  DEV_REPLICAS: "1"
+  DEV_RESOURCES_LIMITS: "false"
+  
+  # Staging
+  STAGING_LOG_LEVEL: "info"
+  STAGING_REPLICAS: "2"
+  STAGING_RESOURCES_LIMITS: "true"
+  
+  # Production
+  PROD_LOG_LEVEL: "warn"
+  PROD_REPLICAS: "3"
+  PROD_RESOURCES_LIMITS: "true"
