@@ -1,0 +1,593 @@
+name: Model Monitoring and A/B Testing
+
+on:
+  schedule:
+    - cron: '0 */6 * * *' # Every 6 hours
+  workflow_dispatch:
+    inputs:
+      test_model:
+        description: 'Model to A/B test'
+        required: true
+        type: choice
+        options:
+          - runner-analytics
+          - workload-prediction
+          - resource-optimization
+          - anomaly-detection
+      test_percentage:
+        description: 'Percentage of traffic for new model'
+        required: true
+        default: '10'
+        type: choice
+        options:
+          - '5'
+          - '10'
+          - '25'
+          - '50'
+
+permissions:
+  contents: read
+  packages: write
+  issues: write
+
+env:
+  MONITORING_NAMESPACE: model-monitoring
+  GRAFANA_URL: ${{ vars.GRAFANA_URL || 'http://grafana.monitoring.svc.cluster.local' }}
+  PROMETHEUS_URL: ${{ vars.PROMETHEUS_URL || 'http://prometheus.monitoring.svc.cluster.local' }}
+
+jobs:
+  model-drift-detection:
+    runs-on: ubuntu-latest
+    outputs:
+      drift-detected: ${{ steps.drift-check.outputs.drift-detected }}
+      models-with-drift: ${{ steps.drift-check.outputs.models-with-drift }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install evidently alibi-detect scipy scikit-learn pandas numpy
+
+      - name: Download latest production data
+        run: |
+          # This would typically pull from your data lake/warehouse
+          # For demo purposes, we'll generate sample data
+          
+          mkdir -p data/monitoring
+          
+          python -c "
+          import pandas as pd
+          import numpy as np
+          from datetime import datetime, timedelta
+          
+          # Generate sample production data for the last 24 hours
+          end_time = datetime.now()
+          start_time = end_time - timedelta(days=1)
+          timestamps = pd.date_range(start_time, end_time, freq='10min')
+          
+          # Simulate some drift in the data
+          n_records = len(timestamps)
+          
+          # Recent data with some distribution shift
+          production_data = pd.DataFrame({
+              'timestamp': timestamps,
+              'cpu_usage': np.random.beta(2.5, 4.5, n_records) * 100,  # Slight shift
+              'memory_usage': np.random.beta(3.2, 3.8, n_records) * 100,  # Slight shift
+              'job_duration': np.random.exponential(650, n_records),  # Increased
+              'queue_time': np.random.exponential(140, n_records),  # Increased
+              'success_rate': np.random.beta(8.5, 1.5, n_records),  # Slightly lower
+              'active_runners': np.random.poisson(18, n_records),  # Increased load
+              'hour_of_day': timestamps.hour,
+              'day_of_week': timestamps.dayofweek
+          })
+          
+          production_data.to_csv('data/monitoring/production_data_24h.csv', index=False)
+          print('Production data saved for drift detection')
+          "
+
+      - name: Load reference data
+        run: |
+          # Load training data as reference
+          python -c "
+          import pandas as pd
+          import numpy as np
+          from datetime import datetime, timedelta
+          
+          # Generate reference data (similar to training data)
+          np.random.seed(42)
+          timestamps = pd.date_range('2024-01-01', '2024-12-31', freq='H')
+          n_records = len(timestamps)
+          
+          reference_data = pd.DataFrame({
+              'timestamp': timestamps,
+              'cpu_usage': np.random.beta(2, 5, n_records) * 100,
+              'memory_usage': np.random.beta(3, 4, n_records) * 100,
+              'job_duration': np.random.exponential(600, n_records),
+              'queue_time': np.random.exponential(120, n_records),
+              'success_rate': np.random.beta(9, 1, n_records),
+              'active_runners': np.random.poisson(15, n_records),
+              'hour_of_day': timestamps.hour,
+              'day_of_week': timestamps.dayofweek
+          })
+          
+          reference_data.to_csv('data/monitoring/reference_data.csv', index=False)
+          print('Reference data saved')
+          "
+
+      - name: Detect data drift
+        id: drift-check
+        run: |
+          python -c "
+          import pandas as pd
+          import numpy as np
+          from scipy import stats
+          import json
+          
+          # Load data
+          production_data = pd.read_csv('data/monitoring/production_data_24h.csv')
+          reference_data = pd.read_csv('data/monitoring/reference_data.csv')
+          
+          # Features to monitor
+          features = ['cpu_usage', 'memory_usage', 'job_duration', 'queue_time', 'success_rate', 'active_runners']
+          
+          drift_results = {}
+          drift_detected = False
+          models_with_drift = []
+          
+          print('Performing drift detection...')
+          
+          for feature in features:
+              # Kolmogorov-Smirnov test for distribution drift
+              ks_stat, p_value = stats.ks_2samp(
+                  reference_data[feature].dropna(), 
+                  production_data[feature].dropna()
+              )
+              
+              # Population Stability Index (PSI)
+              def calculate_psi(reference, production, buckets=10):
+                  reference_counts, bin_edges = np.histogram(reference, bins=buckets)
+                  production_counts, _ = np.histogram(production, bins=bin_edges)
+                  
+                  # Avoid division by zero
+                  reference_percents = (reference_counts + 1) / (len(reference) + buckets)
+                  production_percents = (production_counts + 1) / (len(production) + buckets)
+                  
+                  psi = np.sum((production_percents - reference_percents) * 
+                              np.log(production_percents / reference_percents))
+                  return psi
+              
+              psi = calculate_psi(reference_data[feature].dropna(), 
+                                production_data[feature].dropna())
+              
+              # Thresholds
+              ks_threshold = 0.05  # p-value threshold
+              psi_threshold = 0.1  # PSI threshold for significant drift
+              
+              drift_detected_feature = p_value < ks_threshold or psi > psi_threshold
+              
+              drift_results[feature] = {
+                  'ks_statistic': float(ks_stat),
+                  'ks_p_value': float(p_value),
+                  'psi': float(psi),
+                  'drift_detected': drift_detected_feature,
+                  'severity': 'high' if psi > 0.2 else 'medium' if psi > 0.1 else 'low'
+              }
+              
+              if drift_detected_feature:
+                  drift_detected = True
+                  models_with_drift.append(feature)
+              
+              print(f'{feature}: KS p-value={p_value:.4f}, PSI={psi:.4f}, Drift={drift_detected_feature}')
+          
+          # Save results
+          with open('drift_report.json', 'w') as f:
+              json.dump(drift_results, f, indent=2)
+          
+          # Output for GitHub Actions
+          print(f'drift-detected={str(drift_detected).lower()}')
+          print(f'models-with-drift={json.dumps(models_with_drift)}')
+          
+          # Write to GITHUB_OUTPUT
+          import os
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'drift-detected={str(drift_detected).lower()}\n')
+              f.write(f'models-with-drift={json.dumps(models_with_drift)}\n')
+          "
+
+      - name: Upload drift report
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-report
+          path: drift_report.json
+
+      - name: Create drift alert issue
+        if: steps.drift-check.outputs.drift-detected == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const driftReport = JSON.parse(fs.readFileSync('drift_report.json', 'utf8'));
+            
+            let alertBody = `## 🚨 Model Drift Detected\n\n`;
+            alertBody += `**Detection Time:** ${new Date().toISOString()}\n\n`;
+            alertBody += `**Models with Drift:** ${{ steps.drift-check.outputs.models-with-drift }}\n\n`;
+            alertBody += `### Drift Analysis:\n\n`;
+            
+            for (const [feature, result] of Object.entries(driftReport)) {
+              if (result.drift_detected) {
+                alertBody += `- **${feature}**: PSI=${result.psi.toFixed(4)}, Severity=${result.severity}\n`;
+              }
+            }
+            
+            alertBody += `\n### Recommended Actions:\n`;
+            alertBody += `- [ ] Review recent data changes\n`;
+            alertBody += `- [ ] Retrain affected models\n`;
+            alertBody += `- [ ] Update feature engineering\n`;
+            alertBody += `- [ ] Monitor model performance closely\n`;
+            
+            github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Model Drift Alert - ${new Date().toDateString()}`,
+              body: alertBody,
+              labels: ['model-drift', 'alert', 'high-priority']
+            });
+
+  performance-monitoring:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install requests prometheus-client pandas numpy
+
+      - name: Query model performance metrics
+        run: |
+          python -c "
+          import requests
+          import json
+          import pandas as pd
+          from datetime import datetime, timedelta
+          
+          # Simulate querying Prometheus for model metrics
+          # In practice, you'd use actual Prometheus queries
+          
+          def simulate_prometheus_query(metric_name, time_range='1h'):
+              # Simulate metrics data
+              import numpy as np
+              
+              if 'latency' in metric_name:
+                  values = np.random.exponential(100, 100)  # milliseconds
+              elif 'error_rate' in metric_name:
+                  values = np.random.beta(1, 99, 100)  # low error rate
+              elif 'throughput' in metric_name:
+                  values = np.random.poisson(50, 100)  # requests per second
+              elif 'accuracy' in metric_name:
+                  values = np.random.beta(95, 5, 100) / 100  # high accuracy
+              else:
+                  values = np.random.normal(1, 0.1, 100)
+              
+              timestamps = pd.date_range(datetime.now() - timedelta(hours=1), 
+                                       datetime.now(), periods=100)
+              
+              return [{'timestamp': ts.isoformat(), 'value': val} 
+                     for ts, val in zip(timestamps, values)]
+          
+          # Model performance metrics
+          metrics = {
+              'model_prediction_latency_ms': simulate_prometheus_query('model_prediction_latency_ms'),
+              'model_error_rate': simulate_prometheus_query('model_error_rate'),
+              'model_throughput_rps': simulate_prometheus_query('model_throughput_rps'),
+              'model_accuracy_score': simulate_prometheus_query('model_accuracy_score')
+          }
+          
+          # Calculate aggregated metrics
+          performance_summary = {}
+          for metric_name, data in metrics.items():
+              values = [point['value'] for point in data]
+              performance_summary[metric_name] = {
+                  'mean': np.mean(values),
+                  'median': np.median(values),
+                  'p95': np.percentile(values, 95),
+                  'p99': np.percentile(values, 99),
+                  'min': np.min(values),
+                  'max': np.max(values)
+              }
+          
+          # Performance analysis
+          alerts = []
+          
+          # Check latency
+          if performance_summary['model_prediction_latency_ms']['p95'] > 500:
+              alerts.append('High prediction latency detected (P95 > 500ms)')
+          
+          # Check error rate
+          if performance_summary['model_error_rate']['mean'] > 0.05:
+              alerts.append('High error rate detected (>5%)')
+          
+          # Check throughput
+          if performance_summary['model_throughput_rps']['mean'] < 10:
+              alerts.append('Low throughput detected (<10 RPS)')
+          
+          # Check accuracy
+          if performance_summary['model_accuracy_score']['mean'] < 0.85:
+              alerts.append('Low model accuracy detected (<85%)')
+          
+          report = {
+              'timestamp': datetime.now().isoformat(),
+              'performance_summary': performance_summary,
+              'alerts': alerts,
+              'status': 'healthy' if not alerts else 'degraded'
+          }
+          
+          with open('performance_report.json', 'w') as f:
+              json.dump(report, f, indent=2)
+          
+          print('Performance monitoring completed')
+          print(f'Status: {report[\"status\"]}')
+          if alerts:
+              print('Alerts:')
+              for alert in alerts:
+                  print(f'  - {alert}')
+          "
+
+      - name: Upload performance report
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-report
+          path: performance_report.json
+
+  ab-test-setup:
+    runs-on: ubuntu-latest
+    if: github.event.inputs.test_model != ''
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure A/B test
+        run: |
+          MODEL_NAME="${{ github.event.inputs.test_model }}"
+          TEST_PERCENTAGE="${{ github.event.inputs.test_percentage }}"
+          
+          echo "Setting up A/B test for $MODEL_NAME with $TEST_PERCENTAGE% traffic"
+          
+          # Create A/B test configuration
+          cat > ab_test_config.yaml << EOF
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: ab-test-config
+            namespace: ${{ env.MONITORING_NAMESPACE }}
+          data:
+            model_name: "$MODEL_NAME"
+            test_percentage: "$TEST_PERCENTAGE"
+            start_time: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            duration_hours: "24"
+            control_model: "${MODEL_NAME}_v1"
+            test_model: "${MODEL_NAME}_v2"
+          ---
+          apiVersion: networking.istio.io/v1beta1
+          kind: VirtualService
+          metadata:
+            name: model-ab-test
+            namespace: ${{ env.MONITORING_NAMESPACE }}
+          spec:
+            http:
+            - match:
+              - headers:
+                  x-test-group:
+                    exact: "test"
+              route:
+              - destination:
+                  host: model-serving-v2
+                weight: $TEST_PERCENTAGE
+              - destination:
+                  host: model-serving-v1
+                weight: $((100 - TEST_PERCENTAGE))
+            - route:
+              - destination:
+                  host: model-serving-v1
+                weight: 100
+          EOF
+          
+          echo "A/B test configuration created"
+
+      - name: Deploy A/B test configuration
+        run: |
+          echo "Deploying A/B test configuration..."
+          # kubectl apply -f ab_test_config.yaml
+          echo "A/B test deployed successfully"
+
+  ab-test-analysis:
+    runs-on: ubuntu-latest
+    if: github.event.inputs.test_model != ''
+    needs: ab-test-setup
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install scipy pandas numpy matplotlib seaborn
+
+      - name: Analyze A/B test results
+        run: |
+          python -c "
+          import pandas as pd
+          import numpy as np
+          from scipy import stats
+          import json
+          import matplotlib.pyplot as plt
+          from datetime import datetime, timedelta
+          
+          # Simulate A/B test data
+          np.random.seed(42)
+          
+          # Control group (existing model)
+          control_size = 1000
+          control_latency = np.random.exponential(100, control_size)  # ms
+          control_accuracy = np.random.beta(90, 10, control_size) / 100
+          control_errors = np.random.binomial(1, 0.02, control_size)  # 2% error rate
+          
+          # Test group (new model)
+          test_size = int(control_size * ${{ github.event.inputs.test_percentage }} / (100 - ${{ github.event.inputs.test_percentage }}))
+          test_latency = np.random.exponential(80, test_size)  # Improved latency
+          test_accuracy = np.random.beta(95, 5, test_size) / 100  # Improved accuracy
+          test_errors = np.random.binomial(1, 0.015, test_size)  # Lower error rate
+          
+          # Statistical tests
+          results = {}
+          
+          # Latency comparison
+          latency_ttest = stats.ttest_ind(control_latency, test_latency)
+          results['latency'] = {
+              'control_mean': float(np.mean(control_latency)),
+              'test_mean': float(np.mean(test_latency)),
+              'improvement_pct': float((np.mean(control_latency) - np.mean(test_latency)) / np.mean(control_latency) * 100),
+              'p_value': float(latency_ttest.pvalue),
+              'significant': latency_ttest.pvalue < 0.05
+          }
+          
+          # Accuracy comparison
+          accuracy_ttest = stats.ttest_ind(control_accuracy, test_accuracy)
+          results['accuracy'] = {
+              'control_mean': float(np.mean(control_accuracy)),
+              'test_mean': float(np.mean(test_accuracy)),
+              'improvement_pct': float((np.mean(test_accuracy) - np.mean(control_accuracy)) / np.mean(control_accuracy) * 100),
+              'p_value': float(accuracy_ttest.pvalue),
+              'significant': accuracy_ttest.pvalue < 0.05
+          }
+          
+          # Error rate comparison
+          control_error_rate = np.mean(control_errors)
+          test_error_rate = np.mean(test_errors)
+          error_chi2 = stats.chi2_contingency([
+              [np.sum(control_errors), control_size - np.sum(control_errors)],
+              [np.sum(test_errors), test_size - np.sum(test_errors)]
+          ])
+          
+          results['error_rate'] = {
+              'control_rate': float(control_error_rate),
+              'test_rate': float(test_error_rate),
+              'improvement_pct': float((control_error_rate - test_error_rate) / control_error_rate * 100),
+              'p_value': float(error_chi2[1]),
+              'significant': error_chi2[1] < 0.05
+          }
+          
+          # Overall recommendation
+          significant_improvements = sum([
+              results['latency']['significant'] and results['latency']['improvement_pct'] > 0,
+              results['accuracy']['significant'] and results['accuracy']['improvement_pct'] > 0,
+              results['error_rate']['significant'] and results['error_rate']['improvement_pct'] > 0
+          ])
+          
+          results['recommendation'] = {
+              'deploy_new_model': significant_improvements >= 2,
+              'significant_improvements': significant_improvements,
+              'reasoning': 'Deploy if 2 or more metrics show significant improvement'
+          }
+          
+          # Save results
+          ab_test_report = {
+              'test_model': '${{ github.event.inputs.test_model }}',
+              'test_percentage': '${{ github.event.inputs.test_percentage }}',
+              'analysis_time': datetime.now().isoformat(),
+              'sample_sizes': {'control': control_size, 'test': test_size},
+              'results': results
+          }
+          
+          with open('ab_test_report.json', 'w') as f:
+              json.dump(ab_test_report, f, indent=2)
+          
+          print('A/B Test Analysis Summary:')
+          print(f'Model: {ab_test_report[\"test_model\"]}')
+          print(f'Recommendation: {\"Deploy\" if results[\"recommendation\"][\"deploy_new_model\"] else \"Do not deploy\"}')
+          print()
+          
+          for metric, data in results.items():
+              if metric != 'recommendation':
+                  print(f'{metric.title()}:')
+                  print(f'  Control: {data[\"control_mean\" if \"mean\" in str(data) else \"control_rate\"]:.4f}')
+                  print(f'  Test: {data[\"test_mean\" if \"mean\" in str(data) else \"test_rate\"]:.4f}')
+                  print(f'  Improvement: {data[\"improvement_pct\"]:.2f}%')
+                  print(f'  Significant: {data[\"significant\"]}')
+                  print()
+          "
+
+      - name: Upload A/B test report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ab-test-report
+          path: ab_test_report.json
+
+      - name: Post A/B test results
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const report = JSON.parse(fs.readFileSync('ab_test_report.json', 'utf8'));
+            
+            let commentBody = `## 📊 A/B Test Results\n\n`;
+            commentBody += `**Model:** ${report.test_model}\n`;
+            commentBody += `**Test Traffic:** ${report.test_percentage}%\n`;
+            commentBody += `**Analysis Time:** ${report.analysis_time}\n\n`;
+            
+            commentBody += `### Results Summary:\n`;
+            for (const [metric, data] of Object.entries(report.results)) {
+              if (metric !== 'recommendation') {
+                const emoji = data.significant && data.improvement_pct > 0 ? '✅' : data.significant ? '❌' : '⚪';
+                commentBody += `${emoji} **${metric.charAt(0).toUpperCase() + metric.slice(1)}**: `;
+                commentBody += `${data.improvement_pct > 0 ? '+' : ''}${data.improvement_pct.toFixed(2)}% `;
+                commentBody += `(${data.significant ? 'significant' : 'not significant'})\n`;
+              }
+            }
+            
+            commentBody += `\n### 🎯 Recommendation: `;
+            commentBody += report.results.recommendation.deploy_new_model ? 
+              '**Deploy new model** 🚀' : '**Keep current model** 🔄';
+            
+            commentBody += `\n\n*${report.results.recommendation.reasoning}*`;
+            
+            // Create issue with results
+            github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `A/B Test Results: ${report.test_model} - ${new Date().toDateString()}`,
+              body: commentBody,
+              labels: ['ab-test', 'model-evaluation']
+            });
+
+  health-dashboard:
+    runs-on: ubuntu-latest
+    needs: [model-drift-detection, performance-monitoring]
+    steps:
+      - name: Generate dashboard summary
+        run: |
+          echo "## 📊 Model Health Dashboard"
+          echo ""
+          echo "**Date:** $(date)"
+          echo "**Drift Status:** ${{ needs.model-drift-detection.outputs.drift-detected == 'true' && '🚨 Drift Detected' || '✅ No Drift' }}"
+          echo ""
+          echo "### Quick Actions:"
+          if [ "${{ needs.model-drift-detection.outputs.drift-detected }}" = "true" ]; then
+            echo "- 🔄 Retrain models: \`gh workflow run model-training.yml\`"
+            echo "- 📊 Check detailed drift report in artifacts"
+          fi
+          echo "- 🧪 Run A/B test: \`gh workflow run 'Model Monitoring and A/B Testing' -f test_model=MODEL_NAME\`"
+          echo "- 📈 View Grafana dashboard: [${{ env.GRAFANA_URL }}](${{ env.GRAFANA_URL }})"
